@@ -33,9 +33,10 @@ def _timeout_from_env(default: int = 300) -> int:
     """
     value = os.getenv("REST_TIMEOUT", os.getenv("SOAP_TIMEOUT"))
     try:
-        return int(value) if value else default
+        parsed = int(value) if value else default
     except ValueError:
         return default
+    return parsed if parsed > 0 else default
 
 
 class RESTGeneric:
@@ -72,16 +73,32 @@ class RESTGeneric:
                 callers that forward their own keyword arguments
         """
         self._host = host
-        self.timeout = timeout
+        self.set_timeout(timeout)
         self.base_url = f"http://{host}:{port}/agent"
+        # one connection per client, reused across the polling loops; a
+        # throwaway connection per call makes every transient blip fatal
+        self._http = requests.Session()
 
     def set_timeout(self, timeout: int) -> None:
         """Set the request timeout.
 
         Args:
             timeout: Timeout in seconds
+
+        Raises:
+            ValueError: If the timeout is not a positive number, which would
+                otherwise surface as an opaque error deep inside a request
+                (or, for None, as no timeout at all)
         """
+        if not isinstance(timeout, (int, float)) or timeout <= 0:
+            raise ValueError(f"timeout must be a positive number of seconds, got {timeout!r}")
         self.timeout = timeout
+
+    def __reduce__(self):
+        # a client holds a live connection and its session dies with the
+        # object; a copy sharing that state would force-kill the original's
+        # processes when the copy is garbage collected
+        raise TypeError(f"{type(self).__name__} holds a live agent session and cannot be copied or pickled")
 
     def call_endpoint(
         self,
@@ -111,7 +128,7 @@ class RESTGeneric:
         url = f"{self.base_url}{path}"
         read_timeout = self.timeout if timeout is None else timeout
         try:
-            response = requests.request(
+            response = self._http.request(
                 method,
                 url,
                 json=body,

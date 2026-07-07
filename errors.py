@@ -4,7 +4,13 @@ Error handling for the agent transport clients.
 from typing import Any, Optional
 
 
-class RESTError(Exception):
+class AgentError(Exception):
+    """Common base for both transports' errors, so callers that must survive
+    a host switching transports can catch one ancestor."""
+    pass
+
+
+class RESTError(AgentError):
     """Base exception for all REST-related errors."""
 
     def __init__(
@@ -79,7 +85,7 @@ class RESTResponseError(RESTError):
         super().__init__(full_message, error_type="response", status_code=status_code)
 
 
-class SOAPError(Exception):
+class SOAPError(AgentError):
     """Base exception for legacy SOAP transport errors (implementation elided)."""
     pass
 

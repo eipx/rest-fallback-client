@@ -78,48 +78,77 @@ class ProcessModuleImpl(RESTGeneric):
         """
             Connect to the remote agent to stop a process and return the
             output it produced. Matches the legacy SOAP stopProcess semantics:
-            the agent's REST stop only drains output that is already buffered,
-            so unless forced we first wait for the process to finish and then
-            collect its complete output.
+            the agent reads the process's stdout pipe only when asked, so
+            unless forced we drain the output while waiting for the process
+            to finish (a process writing more than the pipe buffer would
+            otherwise block on write and never exit), then collect the
+            remainder.
 
             @param[in] process_id : The id returned by the agent of the process
                                     we want to stop.
             @param[in] force : Terminate immediately without collecting output.
         """
+        if not process_id:
+            # the legacy SOAP stopProcess answered an empty id with an empty
+            # result
+            return ""
         token = self._process_tokens.get(process_id) or encodeToken(process_id)
         process_path = f"{self._processes_path}/{token}"
         output = ""
-        if not force:
-            deadline = time.monotonic() + self.timeout
-            self._wait_for_exit(process_path, deadline)
-            response = self.call_endpoint(method  = "GET",
-                                          path    = f"{process_path}/output",
-                                          timeout = max(1, int(deadline - time.monotonic())))
-            output = (response or {}).get("output") or ""
-        self.call_endpoint(method = "DELETE",
-                           path   = process_path,
-                           params = {"force" : "true"})
+        try:
+            if not force:
+                deadline = time.monotonic() + self.timeout
+                output = self._drain_until_exit(process_path, deadline)
+                # the process is dead here, so this read blocks to EOF and
+                # returns everything that was still in flight; the drain has
+                # kept the remainder small, so a modest floor suffices even
+                # with the deadline spent
+                response = self.call_endpoint(method  = "GET",
+                                              path    = f"{process_path}/output",
+                                              timeout = max(10, int(deadline - time.monotonic())))
+                output += (response or {}).get("output") or ""
+            self.call_endpoint(method = "DELETE",
+                               path   = process_path,
+                               params = {"force" : "true"})
+        except RESTResponseError as error:
+            # the legacy SOAP stopProcess answered an unknown or
+            # already-reaped process id with an empty result, not an error
+            if error.status_code != 404:
+                raise
         self._process_tokens.pop(process_id, None)
         if process_id == self._process_id:
             self._process_id = None
         return output
 
-    def _wait_for_exit(self, process_path : str, deadline : float):
+    def _drain_until_exit(self, process_path : str, deadline : float):
         """
-            Polls the agent until the process is no longer running, mirroring
-            the blocking read of the legacy SOAP stopProcess. Polling also
-            refreshes the process/session idle timers in the agent as a side
-            effect.
+            Polls the agent until the process is no longer running, draining
+            its buffered output on every pass, and returns the drained output.
+            The drain is what mirrors the blocking read of the legacy SOAP
+            stopProcess: the agent has no reader thread, so without it a
+            process filling the stdout pipe would block on write forever.
+            Polling also refreshes the process/session idle timers in the
+            agent.
 
             @param[in] process_path : REST path of the process resource.
             @param[in] deadline : Monotonic time after which we stop waiting.
         """
+        chunks = []
         delay = self.POLL_INITIAL_DELAY
         while True:
-            response = self.call_endpoint(method = "GET",
-                                          path   = process_path)
+            # cap each call by the remaining budget so a hung agent cannot
+            # stall a single read past the caller's deadline
+            remaining = max(1, int(deadline - time.monotonic()))
+            response = self.call_endpoint(method  = "GET",
+                                          path    = process_path,
+                                          timeout = remaining)
             if (response or {}).get("status") != "running":
-                return
+                return "".join(chunks)
+            # non-blocking readAvailable on the agent's side while running
+            response = self.call_endpoint(method  = "GET",
+                                          path    = f"{process_path}/output",
+                                          timeout = remaining)
+            chunks.append((response or {}).get("output") or "")
             if time.monotonic() >= deadline:
                 raise RESTTimeoutError(self.timeout, f"stopProcess {process_path}")
             time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
